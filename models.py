@@ -14,13 +14,14 @@ load_dotenv()
 class POIPreferences(BaseModel):
     """Default POI preferences for the user."""
     category: Optional[str] = None
-    cuisine: Optional[str] = None
+    cuisine: Optional[str | List[str]] = None
     price_level: Optional[str] = None
     radius_km: Optional[float] = None
     open_now: Optional[bool] = None
     rating: Optional[float] = None
     parking: Optional[bool] = None
     has_outdoor_seating: Optional[bool] = None
+    wifi: Optional[str] = None
     noise_level: Optional[str] = None
     good_for_kids: Optional[bool] = None
     name: Optional[str] = None

@@ -15,7 +15,8 @@ from prompts import PROMPT_KV_MEMORY_CONSTRUCT, PROMPT_KV_MEMORY_RETRIEVE
 from utils.format import extract_json_list
 
 
-KV_COLUMNS = ["user_id", "key", "value", "condition", "timestamp", "session_id"]
+KV_COLUMNS = ["user_id", "holder", "key", "value", "condition", "timestamp", "session_id"]
+KV_SCHEMA_VERSION = "kv-v2"
 DATA_DIR = Path(
     os.environ.get("NAV_MEMORY_DIR")
     or Path(__file__).resolve().parents[1] / "data"
@@ -45,6 +46,21 @@ def _normalize_user_id(user_id: Any) -> str:
 
 def _normalize_key(key: Any) -> str:
     return str(key or "").strip()
+
+
+def _normalize_holder(holder: Any) -> str:
+    normalized = str(holder or "user").strip().casefold()
+    return "user" if normalized in ("", "user", "driver", "self") else normalized
+
+
+def _cuisine_values(value: Any) -> List[str]:
+    values = value if isinstance(value, list) else str(value or "").split(",")
+    result = []
+    for item in values:
+        text = str(item).strip()
+        if text and text.casefold() not in {existing.casefold() for existing in result}:
+            result.append(text)
+    return result
 
 
 def _normalize_text(value: Any, limit: Optional[int] = None) -> str:
@@ -92,6 +108,7 @@ def _load_kv_memory(memory_path: Path = KV_MEMORY_PATH) -> pd.DataFrame:
     for column in KV_COLUMNS:
         if column not in memory_df.columns:
             memory_df[column] = ""
+    memory_df["holder"] = memory_df["holder"].map(_normalize_holder)
     return memory_df[KV_COLUMNS].fillna("")
 
 
@@ -107,16 +124,19 @@ def memory_add(
     condition: str = "",
     session_id: str = "",
     memory_path: Path = KV_MEMORY_PATH,
+    holder: str = "user",
 ) -> Optional[Dict[str, str]]:
-    """Create or overwrite a KV memory entry for one user/key/condition."""
+    """Store a scoped preference, merging cuisines until explicitly removed."""
     normalized_key = _normalize_key(key)
-    normalized_value = _normalize_text(value, limit=50)
+    is_cuisine = normalized_key.casefold() == "user_cuisine_preference"
+    normalized_value = ", ".join(_cuisine_values(value)) if is_cuisine else _normalize_text(value, limit=50)
     normalized_condition = _normalize_condition(condition)
     if not normalized_key or not normalized_value:
         return None
 
     row = {
         "user_id": _normalize_user_id(user_id),
+        "holder": _normalize_holder(holder),
         "key": normalized_key,
         "value": normalized_value,
         "condition": normalized_condition,
@@ -128,9 +148,13 @@ def memory_add(
         memory_df = _load_kv_memory(memory_path)
         same_entry = (
             (memory_df["user_id"] == row["user_id"])
+            & (memory_df["holder"] == row["holder"])
             & (memory_df["key"].str.lower() == normalized_key.lower())
             & (memory_df["condition"].str.lower() == normalized_condition.lower())
         )
+        if is_cuisine:
+            values = [item for existing in memory_df.loc[same_entry, "value"] for item in _cuisine_values(existing)]
+            row["value"] = ", ".join(_cuisine_values(values + _cuisine_values(normalized_value)))
         memory_df = memory_df.loc[~same_entry].copy()
         memory_df = pd.concat([memory_df, pd.DataFrame([row])], ignore_index=True)
         _save_kv_memory(memory_df, memory_path)
@@ -141,6 +165,7 @@ def memory_remove(
     user_id: Any,
     key: str,
     memory_path: Path = KV_MEMORY_PATH,
+    holder: str = "user",
 ) -> int:
     """Delete matching entries for one user/key and return number removed."""
     normalized_key = _normalize_key(key)
@@ -151,6 +176,7 @@ def memory_remove(
         memory_df = _load_kv_memory(memory_path)
         same_entry = (
             (memory_df["user_id"] == _normalize_user_id(user_id))
+            & (memory_df["holder"] == _normalize_holder(holder))
             & (memory_df["key"].str.lower() == normalized_key.lower())
         )
         removed = int(same_entry.sum())
@@ -165,12 +191,13 @@ def memory_list(user_id: Any, memory_path: Path = KV_MEMORY_PATH) -> List[Dict[s
     return user_df.to_dict(orient="records")
 
 
-def memory_search(user_id: Any, key: str, memory_path: Path = KV_MEMORY_PATH) -> List[Dict[str, str]]:
+def memory_search(user_id: Any, key: str, memory_path: Path = KV_MEMORY_PATH, holder: str = "user") -> List[Dict[str, str]]:
     normalized_key = _normalize_key(key).lower()
     if not normalized_key:
         return []
 
-    entries = memory_list(user_id, memory_path=memory_path)
+    entries = [entry for entry in memory_list(user_id, memory_path=memory_path)
+               if entry["holder"] == _normalize_holder(holder)]
     exact = [entry for entry in entries if entry["key"].lower() == normalized_key]
     if exact:
         return exact
@@ -239,12 +266,12 @@ def save_to_kv_store(
 
     current_entries = memory_list(user_id, memory_path=memory_path)
     prompt = PROMPT_KV_MEMORY_CONSTRUCT.format(
-        current_keys=json.dumps([entry["key"] for entry in current_entries], ensure_ascii=False, indent=2),
+        current_keys=json.dumps(current_entries, ensure_ascii=False, indent=2),
         conversation_turn=json.dumps(conversation_turn, ensure_ascii=False, indent=2)
         if not isinstance(conversation_turn, str)
         else conversation_turn,
     )
-    response, tokens_input, tokens_output = pass_llm(prompt=prompt, model=llm_model, max_tokens=500)
+    response, tokens_input, tokens_output = pass_llm(prompt=prompt, model=llm_model, max_tokens=4096)
     print("[DEBUG] KV memory construction raw response:", response)
     calls = _extract_tool_calls(response)
     executed = []
@@ -253,20 +280,22 @@ def save_to_kv_store(
         name = _tool_name(call)
         args = _tool_args(call)
         key = _normalize_key(args.get("key"))
+        holder = _normalize_holder(args.get("holder"))
         if not key:
             continue
 
         if name in ("memory_search", "search"):
-            executed.append({"tool": "memory_search", "key": key, "result": memory_search(user_id, key, memory_path)})
+            executed.append({"tool": "memory_search", "key": key, "holder": holder,
+                             "result": memory_search(user_id, key, memory_path, holder=holder)})
             continue
 
         if name in ("memory_remove", "remove"):
-            removed = memory_remove(user_id, key, memory_path=memory_path)
-            executed.append({"tool": "memory_remove", "key": key, "removed": removed})
+            removed = memory_remove(user_id, key, memory_path=memory_path, holder=holder)
+            executed.append({"tool": "memory_remove", "key": key, "holder": holder, "removed": removed})
             continue
 
         if name in ("memory_add", "add") or "value" in args:
-            existing = memory_search(user_id, key, memory_path)
+            existing = memory_search(user_id, key, memory_path, holder=holder)
             row = memory_add(
                 user_id,
                 key,
@@ -274,6 +303,7 @@ def save_to_kv_store(
                 condition=args.get("condition", ""),
                 session_id=session_id,
                 memory_path=memory_path,
+                holder=holder,
             )
             if row:
                 executed.append({"tool": "memory_add", "key": key, "previous": existing, "row": row})
@@ -362,7 +392,9 @@ def _label_for_key(key: str) -> str:
 def format_kv_context(entries: List[Dict[str, str]], episodic_memory: Optional[Dict[str, str]] = None) -> str:
     lines = ["User preferences from memory:"]
     for entry in entries:
-        lines.append(f"- {_label_for_key(entry.get('key', ''))}: {entry.get('value', '')}")
+        holder = _normalize_holder(entry.get("holder"))
+        owner = "" if holder == "user" else f"[{holder}] "
+        lines.append(f"- {owner}{_label_for_key(entry.get('key', ''))}: {entry.get('value', '')}")
     if episodic_memory and episodic_memory.get("summary"):
         lines.append("Recent navigation episode from memory:")
         lines.append(f"- {episodic_memory['summary']}")
@@ -388,23 +420,32 @@ def retrieve_from_kv_store(
         memories=json.dumps(entries, ensure_ascii=False, indent=2),
     )
     response, tokens_input, tokens_output = pass_llm(prompt=prompt, model=llm_model, max_tokens=350)
+    print("[DEBUG] KV memory retrieval raw response:", response)
     calls = _extract_tool_calls(response)
 
     selected = []
+    rejected = []
     seen = set()
     for call in calls:
         args = _tool_args(call)
         key = _normalize_key(args.get("key"))
+        holder = _normalize_holder(args.get("holder"))
         if not key:
             continue
-        for entry in memory_search(user_id, key, memory_path=memory_path):
-            entry_id = (entry.get("user_id", ""), entry.get("key", ""), entry.get("condition", ""))
+        for entry in memory_search(user_id, key, memory_path=memory_path, holder=holder):
+            entry_id = (entry.get("user_id", ""), entry["holder"], entry.get("key", ""), entry.get("condition", ""))
             if entry_id in seen:
                 continue
             if not _condition_matches(query, entry.get("condition", "")):
+                rejected.append({"entry": entry, "reason": "condition_mismatch"})
                 continue
             selected.append(entry)
             seen.add(entry_id)
+
+    holders = {entry["holder"] for entry in selected if entry["key"].casefold() != "person_relationship"}
+    if len(holders) > 1:
+        rejected.extend({"entry": entry, "reason": "mixed_preference_holders"} for entry in selected)
+        selected = []
 
     episodic_memory = (
         _latest_episodic_memory(episodic_memory_path)
@@ -413,6 +454,9 @@ def retrieve_from_kv_store(
     )
     return {
         "entries": selected,
+        "schema_version": KV_SCHEMA_VERSION,
+        "raw_response": response,
+        "rejected": rejected,
         "context": format_kv_context(selected, episodic_memory=episodic_memory),
         "episodic_memory": episodic_memory,
         "tokens_input": tokens_input,

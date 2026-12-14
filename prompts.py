@@ -102,6 +102,7 @@ PROMPT_PARSE_CONSTRAINTS = """
             - rating: float between 1.0 and 5.0 or null
             - parking: true/false/null
                         - has_outdoor_seating: true/false/null
+                        - wifi: "free", "paid", "no", or null
                         - noise_level: string or null (e.g., "quiet", "average", "loud")
                         - good_for_kids: true/false/null
             - name: string or null (specific name or partial name of the place). The name is a unique identifier. 
@@ -197,6 +198,7 @@ Return schema:
     "rating": float or null,
     "parking": true/false/null,
     "has_outdoor_seating": true/false/null,
+    "wifi": "free"/"paid"/"no"/null,
     "noise_level": string or null,
     "good_for_kids": true/false/null,
 
@@ -214,11 +216,20 @@ Critical constraints:
    User_cuisine_preference, User_price_preference, User_route_avoid,
    User_home_address, User_dietary_restriction, User_noise_level_preference,
    User_good_for_kids_preference, User_parking_preference.
+4. Every tool call must include holder: "user" for the driver, otherwise the
+    person's name. Keep the same preference keys for different holders. Never
+    store another person's preferences as the driver's preferences.
+5. Retain relationships needed to resolve preference holders, using key
+    Person_relationship, holder equal to the person's name, and a concise value
+    such as "driver's brother" or "Marco's friend". Do not invent relationships.
+6. Cuisine additions are alternatives and are merged. For an explicit correction
+    or replacement, remove the old cuisine key for that holder before adding it.
+7. Wi-Fi preferences use User_wifi_preference with free/paid/no values.
 
 Available tools are represented as JSON objects:
-- {{"tool": "memory_search", "arguments": {{"key": "User_cuisine_preference"}}}}
-- {{"tool": "memory_add", "arguments": {{"key": "User_cuisine_preference", "value": "Italian", "condition": ""}}}}
-- {{"tool": "memory_remove", "arguments": {{"key": "User_cuisine_preference"}}}}
+- {{"tool": "memory_search", "arguments": {{"key": "User_cuisine_preference", "holder": "user"}}}}
+- {{"tool": "memory_add", "arguments": {{"key": "User_cuisine_preference", "holder": "Omar", "value": "Greek", "condition": ""}}}}
+- {{"tool": "memory_remove", "arguments": {{"key": "User_cuisine_preference", "holder": "Omar"}}}}
 
 Must capture:
 - POI, route, destination, parking, price, cuisine, dietary, family/kids, ambience, accessibility, and in-car setting preferences.
@@ -226,15 +237,15 @@ Must capture:
 - User-specific conflicts and corrections to previous preferences.
 
 Do not capture:
-- General life events, hobbies, work details, personal relationships, small talk, or one-off facts with no future navigation/vehicle relevance.
+- General life events, hobbies, work details, small talk, or relationships not needed to resolve navigation preference holders.
 
 Rules:
-- If adding or updating a key, call memory_search for that key before memory_add.
+- If adding or updating a key, call memory_search for that key and holder before memory_add.
 - If the user explicitly corrects, cancels, or rejects a preference, call memory_remove.
 - If no relevant information is mentioned today, return [].
 - Return ONLY a valid JSON list of tool calls. No markdown or explanation.
 
-Current memory keys:
+Current memories, including their holders:
 {current_keys}
 
 Today's conversation:
@@ -251,9 +262,14 @@ Stored memories for this user:
 {memories}
 
 Available retrieval tool:
-- {{"tool": "memory_search", "arguments": {{"key": "User_cuisine_preference"}}}}
+- {{"tool": "memory_search", "arguments": {{"key": "User_cuisine_preference", "holder": "Omar"}}}}
 
 Rules:
+- Resolve the preference holder from the query and stored relationship facts.
+    Every memory_search call must include holder: "user" for the driver or the
+    stored person's name. Select preferences only for that one holder. A query
+    about Omar must not use the driver's preferences. If the holder cannot be
+    resolved, return [] rather than substituting another person's preferences.
 - Select only memories that can help fill POI/navigation constraints for this query.
 - Include route, destination, cuisine, price, dietary, parking, kids/family, ambience, accessibility, and address preferences when relevant.
 - Do not select unrelated memories.

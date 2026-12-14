@@ -1,5 +1,4 @@
 import subprocess
-from llm.call_openai import call_openai, call_openai_gpt5_models
 import os
 from dotenv import load_dotenv
 import traceback
@@ -51,6 +50,8 @@ def pass_llm(prompt,
                 model=model
             )
         elif model in ("gpt-5", "gpt-5-chat","gpt-5-mini"):
+            from llm.call_openai import call_openai_gpt5_models
+
             response, input_tokens, output_tokens = call_openai_gpt5_models(
                 prompt=prompt,
                 max_completion_tokens=max_tokens,
@@ -59,11 +60,23 @@ def pass_llm(prompt,
                 model=model
             )
         elif model in ("gpt-4o", "gpt-35-turbo", "gpt-4", "gpt-4o-mini"):
+            from llm.call_openai import call_openai
+
             response, input_tokens, output_tokens = call_openai(
                 prompt=prompt,
                 max_tokens=max_tokens,
                 system_prompt=system_prompt,
                 temperature=temperature,
+                model=model
+            )
+        elif model == "DeepSeek-V4-Pro":
+            from llm.call_azure_models import call_azure_models
+
+            response, input_tokens, output_tokens = call_azure_models(
+                prompt=prompt,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                system_prompt=system_prompt,
                 model=model
             )
         elif model in ("DeepSeek-V3-0324"):

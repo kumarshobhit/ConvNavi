@@ -72,6 +72,7 @@ POI_CONSTRAINT_FIELDS = [
     "rating",
     "parking",
     "has_outdoor_seating",
+    "wifi",
     "noise_level",
     "good_for_kids",
     "name",
@@ -83,6 +84,7 @@ POI_OUTPUT_COLUMNS = [
     "price_level",
     "address",
     "has_outdoor_seating",
+    "wifi",
     "noise_level",
     "good_for_kids",
     "parking",
@@ -191,6 +193,11 @@ def _with_derived_poi_columns(df):
     if "good_for_kids" not in df.columns:
         df["good_for_kids"] = df["attributes"].apply(
             lambda attributes: _extract_attribute(attributes, "GoodForKids", "bool")
+        )
+
+    if "wifi" not in df.columns:
+        df["wifi"] = df["attributes"].apply(
+            lambda attributes: _extract_attribute(attributes, "WiFi", "text")
         )
 
     if "parking" not in df.columns:
@@ -442,6 +449,7 @@ def apply_kv_entries_to_constraints(constraints: Dict[str, Any], kv_entries: Lis
         "user_cuisine_preference": "cuisine",
         "user_price_preference": "price_level",
         "user_parking_preference": "parking",
+        "user_wifi_preference": "wifi",
         "user_noise_level_preference": "noise_level",
         "user_good_for_kids_preference": "good_for_kids",
         "user_dietary_restriction": "cuisine",
@@ -457,6 +465,8 @@ def apply_kv_entries_to_constraints(constraints: Dict[str, Any], kv_entries: Lis
             continue
         if field == "price_level":
             value = _normalize_price_preference(value)
+        elif field == "wifi":
+            value = _normalize_text_like(value)
         elif field == "cuisine" and isinstance(value, str):
             cuisines = [cuisine.strip() for cuisine in value.split(",") if cuisine.strip()]
             value = cuisines if len(cuisines) > 1 else cuisines[0] if cuisines else value
@@ -657,6 +667,12 @@ def apply_structured_filters(df, intent, user_location,
             df_filtered = df_filtered[
                 df_filtered['noise_level'].fillna("").astype(str).str.lower().str.strip() == expected_value
             ]
+        print(df_filtered.head())
+
+    if len(df_filtered) > 0 and intent.get("wifi") is not None:
+        expected_value = _normalize_text_like(intent["wifi"])
+        if expected_value is not None and 'wifi' in df_filtered.columns:
+            df_filtered = df_filtered[df_filtered['wifi'].apply(_normalize_text_like) == expected_value]
         print(df_filtered.head())
 
     if len(df_filtered) > 0 and intent.get("good_for_kids") is not None:
@@ -1228,6 +1244,9 @@ def load_dataset(path_dataset, nrows, filter_city):
     )
     df_filtered['good_for_kids'] = df_filtered['attributes'].apply(
         lambda attributes: _extract_attribute(attributes, "GoodForKids", "bool")
+    )
+    df_filtered['wifi'] = df_filtered['attributes'].apply(
+        lambda attributes: _extract_attribute(attributes, "WiFi", "text")
     )
     df_filtered['text'] = df_filtered.apply(preprocess_poi_json, axis=1)
 

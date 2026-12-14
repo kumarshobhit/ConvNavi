@@ -59,6 +59,7 @@ class POIQueryRequest(BaseModel):
     user_location: Optional[Tuple[float, float]] = Field(default=user_location)
     parking: Optional[str] = None
     has_outdoor_seating: Optional[bool] = None
+    wifi: Optional[str] = None
     noise_level: Optional[str] = None
     good_for_kids: Optional[bool] = None
     

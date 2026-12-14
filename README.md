@@ -1,6 +1,31 @@
 <h1 align="center">ConvNavi</h1>
 <h3 align="center">LLM-Based Place Search and POI Recommendation</h3>
 
+## KV-v2 Experimental Scope
+
+KV rows keep the account `user_id` separate from the preference `holder`.
+The driver uses holder `user`; other people use their names. Holder-scoped
+relationship records support references such as a brother's friend. All these
+facts come from the supplied conversation, not from an evaluation KG or oracle.
+Legacy rows without a holder are read as driver preferences without rewriting
+their files.
+
+Cuisine additions preserve alternatives for the same holder/key/condition.
+Explicit corrections still use remove-then-add. Retrieval remains LLM-selected
+using the original algorithm and condition checks, with holder-specific search
+and rejection of mixed-holder preferences rather than merging different people.
+Raw retrieval responses and rejection reasons are included in diagnostics.
+
+Construction allows 4096 output tokens instead of 500: a live fixed-history smoke
+test hit the old cap and ended mid-JSON before representing later people. This
+removes the observed hard cutoff, not extraction errors. FAISS stores the supplied
+history directly without generating these construction tool calls. Retrieval's
+350-token limit, prompts and selection algorithm are unchanged by this budget fix.
+Omissions, mistaken holder resolution and downstream memory-use failures can
+still occur. Wi-Fi model, metadata and filter support is
+added for compatibility with the same amenities benchmark. The STELLAR KV
+launcher provides fresh batch-specific stores and results for the five methods.
+
 ---
 
 ## Overview
