@@ -50,6 +50,9 @@ def call_openai(prompt,
         max_tokens=max_tokens,
         messages=build_messages(prompt, system_prompt),
     )
+    from llm.llm_selector import record_llm_response
+
+    record_llm_response(response, model, temperature, prompt)
     input_tokens = response.usage.prompt_tokens
     output_tokens = response.usage.completion_tokens
 

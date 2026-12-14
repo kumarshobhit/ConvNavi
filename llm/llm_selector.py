@@ -1,8 +1,9 @@
 import subprocess
-from llm.call_openai import call_openai, call_openai_gpt5_models
 import os
 from dotenv import load_dotenv
 import traceback
+import hashlib
+from contextvars import ContextVar
 from llm.price_table import rates
 
 load_dotenv()
@@ -13,6 +14,31 @@ TOTAL_TOKENS_OUT = 0
 
 TOTAL_COSTS = 0
 QUERY_COSTS = 0
+
+_DIAGNOSTIC_CALLS = ContextVar("convnavi_diagnostic_calls", default=None)
+
+
+def begin_llm_diagnostics(enabled):
+    _DIAGNOSTIC_CALLS.set([] if enabled else None)
+
+
+def get_llm_diagnostics():
+    return list(_DIAGNOSTIC_CALLS.get() or [])
+
+
+def record_llm_response(response, model, temperature, prompt):
+    calls = _DIAGNOSTIC_CALLS.get()
+    if calls is not None:
+        calls.append({
+            "requested_model": model,
+            "response_model": getattr(response, "model", None),
+            "system_fingerprint": getattr(response, "system_fingerprint", None),
+            "response_id": getattr(response, "id", None),
+            "request_id": getattr(response, "_request_id", None),
+            "temperature": temperature,
+            "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+            "response_text": response.choices[0].message.content,
+        })
 
 def ensure_model(model_name):
     try:
@@ -56,6 +82,8 @@ def pass_llm(prompt,
                 model=model
             )
         elif model in ("gpt-5", "gpt-5-chat","gpt-5-mini"):
+            from llm.call_openai import call_openai_gpt5_models
+
             response, input_tokens, output_tokens = call_openai_gpt5_models(
                 prompt=prompt,
                 max_completion_tokens=max_tokens,
@@ -64,12 +92,24 @@ def pass_llm(prompt,
                 model=model
             )
         elif model in ("gpt-4o", "gpt-35-turbo", "gpt-4", "gpt-4o-mini"):
+            from llm.call_openai import call_openai
+
             response, input_tokens, output_tokens = call_openai(
                 prompt=prompt,
                 max_tokens=max_tokens,
                 system_prompt=system_prompt,
                 temperature=temperature,
                 model=model
+            )
+        elif model in ("DeepSeek-V4-Pro", "DeepSeek-V4-Flash", "DeepSeek-V3.2", "Kimi-K2", "Kimi-K2.5"):
+            from llm.call_azure_models import call_azure_models
+
+            response, input_tokens, output_tokens = call_azure_models(
+                prompt=prompt,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                system_prompt=system_prompt,
+                model=model,
             )
         elif model in ("DeepSeek-V3-0324"):
             from llm.call_deepseek import call_deepseek

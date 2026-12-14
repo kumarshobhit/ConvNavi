@@ -102,6 +102,7 @@ PROMPT_PARSE_CONSTRAINTS = """
             - rating: float between 1.0 and 5.0 or null
             - parking: true/false/null
                         - has_outdoor_seating: true/false/null
+                        - wifi: "free", "paid", "no", or null; only constrain it when Wi-Fi is requested
                         - noise_level: string or null (e.g., "quiet", "average", "loud")
                         - good_for_kids: true/false/null
             - name: string or null (specific name or partial name of the place). The name is a unique identifier. 
@@ -193,6 +194,7 @@ Return schema:
     "rating": float or null,
     "parking": true/false/null,
     "has_outdoor_seating": true/false/null,
+    "wifi": "free", "paid", "no", or null,
     "noise_level": string or null,
     "good_for_kids": true/false/null,
     "name": string or null

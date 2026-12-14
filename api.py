@@ -58,6 +58,7 @@ class POIQueryRequest(BaseModel):
     user_location: Optional[Tuple[float, float]] = Field(default=user_location)
     parking: Optional[str] = None
     has_outdoor_seating: Optional[bool] = None
+    wifi: Optional[str] = None
     noise_level: Optional[str] = None
     good_for_kids: Optional[bool] = None
     
@@ -130,7 +131,13 @@ def query_handler(request: QueryRequest):
         # set the llm to be used for answering
         if request.llm_type is not None:
             os.environ['LLM_MODEL'] = request.llm_type
-        llm_model = os.environ['LLM_MODEL']
+        llm_model = (
+            os.getenv("LLM_MODEL")
+            or os.getenv("LITELLM_MODEL")
+            or os.getenv("AZURE_OPENAI_DEPLOYMENT")
+        )
+        if not llm_model:
+            raise RuntimeError("No LLM model is configured.")
         print("LLM model set: ", llm_model)
         output = run_rag_navigation(
             query=request.query,

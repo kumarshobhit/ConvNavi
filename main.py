@@ -13,7 +13,10 @@ import re
 import threading
 from pathlib import Path
 from car.state import ENUM_MAP, POSSIBLE_CAR_VALUES
-from llm.llm_selector import pass_llm, get_total_tokens, get_total_costs, get_query_costs
+from llm.llm_selector import (
+    pass_llm, get_total_tokens, get_total_costs, get_query_costs,
+    begin_llm_diagnostics, get_llm_diagnostics,
+)
 import os
 from models import SessionManager, Turn, Context, POIPreferences
 from sentence_transformers import SentenceTransformer, util
@@ -42,6 +45,7 @@ load_dotenv()
 top_k = int(os.environ.get("TOP_K", 3))
 NAV_MEMORY_MAX_ENTRIES = int(os.environ.get("NAV_MEMORY_MAX_ENTRIES", 1000))
 NAV_MEMORY_TOP_K = int(os.environ.get("NAV_MEMORY_TOP_K", 7))
+NAV_MEMORY_BACKEND = os.environ.get("NAV_MEMORY_BACKEND", "faiss").strip().lower()
 USE_MEMORY = os.environ.get("USE_MEMORY", "true").strip().lower() not in ("0", "false", "no", "off")
 EPISODIC_MEMORY_BATCH_SIZE = int(os.environ.get("EPISODIC_MEMORY_BATCH_SIZE", int(os.environ.get("MAX_TURNS", 10))))
 EMBEDDING_DEVICE = os.environ.get("EMBEDDING_DEVICE", "auto").strip().lower()
@@ -56,8 +60,12 @@ NAV_MEMORY_PATH = NAV_MEMORY_DIR / "navigation_memory.csv"
 NAV_MEMORY_EMBEDDINGS_PATH = NAV_MEMORY_DIR / "navigation_memory_embeddings.npy"
 NAV_MEMORY_FAISS_PATH = NAV_MEMORY_DIR / "navigation_memory.faiss"
 NAV_MEMORY_LOCK = threading.Lock()
+_MEMPALACE_MEMORY = None
 
-print(f"episodic memory config - USE_MEMORY: {USE_MEMORY}, BATCH_SIZE: {EPISODIC_MEMORY_BATCH_SIZE}, EMBEDDING_DEVICE: {EMBEDDING_DEVICE}")
+if NAV_MEMORY_BACKEND not in ("faiss", "mempalace"):
+    raise ValueError("NAV_MEMORY_BACKEND must be 'faiss' or 'mempalace'.")
+
+print(f"episodic memory config - USE_MEMORY: {USE_MEMORY}, BACKEND: {NAV_MEMORY_BACKEND}, BATCH_SIZE: {EPISODIC_MEMORY_BATCH_SIZE}, EMBEDDING_DEVICE: {EMBEDDING_DEVICE}")
 
 # Load embedding model once
 model = SentenceTransformer('all-MiniLM-L6-v2', device=EMBEDDING_DEVICE)
@@ -72,6 +80,7 @@ POI_CONSTRAINT_FIELDS = [
     "rating",
     "parking",
     "has_outdoor_seating",
+    "wifi",
     "noise_level",
     "good_for_kids",
     "name",
@@ -83,6 +92,7 @@ POI_OUTPUT_COLUMNS = [
     "price_level",
     "address",
     "has_outdoor_seating",
+    "wifi",
     "noise_level",
     "good_for_kids",
     "parking",
@@ -110,6 +120,19 @@ Be concise unter 15 words.
 def embed_texts(texts):
     """Embed a list of texts and return tensors."""
     return model.encode(texts, convert_to_tensor=True)
+
+
+def _mempalace_memory():
+    global _MEMPALACE_MEMORY
+    if _MEMPALACE_MEMORY is None:
+        from memory.mempalace_store import MemPalaceNavigationMemory
+
+        _MEMPALACE_MEMORY = MemPalaceNavigationMemory(
+            memory_dir=NAV_MEMORY_DIR,
+            max_entries=NAV_MEMORY_MAX_ENTRIES,
+            embed_texts=embed_texts,
+        )
+    return _MEMPALACE_MEMORY
 
 
 def preprocess_poi_json(row):
@@ -193,6 +216,11 @@ def _with_derived_poi_columns(df):
             lambda attributes: _extract_attribute(attributes, "GoodForKids", "bool")
         )
 
+    if "wifi" not in df.columns:
+        df["wifi"] = df["attributes"].apply(
+            lambda attributes: _extract_attribute(attributes, "WiFi", "text")
+        )
+
     if "parking" not in df.columns:
         def _has_parking(attributes):
             try:
@@ -255,6 +283,14 @@ def append_navigation_memory_episode(summary: str, conversation_id: str, memory_
         return
 
     with NAV_MEMORY_LOCK:
+        if NAV_MEMORY_BACKEND == "mempalace":
+            _mempalace_memory().append({
+                "time": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+                "conversation_id": str(conversation_id),
+                "summary": summary,
+            })
+            return
+
         memory_df = load_navigation_memory(memory_path)
         embeddings = load_navigation_memory_embeddings(memory_df, memory_path)
 
@@ -291,9 +327,11 @@ def append_navigation_memory_episode(summary: str, conversation_id: str, memory_
 
 def replace_navigation_memory(rows: List[Dict[str, Any]], memory_path: Path = NAV_MEMORY_PATH) -> int:
     """Replace the whole episodic memory and rebuild its embeddings and FAISS index."""
-    memory_df = pd.DataFrame(rows, columns=["time", "conversation_id", "summary"]).fillna("")
-
     with NAV_MEMORY_LOCK:
+        if NAV_MEMORY_BACKEND == "mempalace":
+            return _mempalace_memory().replace(rows)
+
+        memory_df = pd.DataFrame(rows, columns=["time", "conversation_id", "summary"]).fillna("")
         memory_path.parent.mkdir(parents=True, exist_ok=True)
         memory_df.to_csv(memory_path, index=False)
 
@@ -392,10 +430,6 @@ def retrieve_navigation_memory(query: str, constraints: Dict[str, Any], missing_
     if not USE_MEMORY:
         return []
 
-    memory_df = load_navigation_memory(memory_path)
-    if memory_df.empty:
-        return []
-
     missing_fields = missing_fields or []
     missing_fields_text = ", ".join(missing_fields) if missing_fields else "none"
     search_text = (
@@ -403,6 +437,14 @@ def retrieve_navigation_memory(query: str, constraints: Dict[str, Any], missing_
         f"missing fields: {missing_fields_text}"
     )
     print("search_text:", search_text)
+
+    if NAV_MEMORY_BACKEND == "mempalace":
+        return [result.__dict__ for result in _mempalace_memory().search(search_text, top_k)]
+
+    memory_df = load_navigation_memory(memory_path)
+    if memory_df.empty:
+        return []
+
     search_embedding = np.asarray(embed_texts([search_text]).cpu().numpy(), dtype=np.float32)
     faiss.normalize_L2(search_embedding)
 
@@ -431,7 +473,8 @@ def retrieve_navigation_memory(query: str, constraints: Dict[str, Any], missing_
 
 
 def fill_missing_constraints_with_memory(query: str, history: str, constraints: Dict[str, Any], context: Context,
-                                        llm_model: str = "", skip_fields: List[str] = None):
+                                        llm_model: str = "", skip_fields: List[str] = None,
+                                        diagnostics=None):
     canonical_fields = POI_CONSTRAINT_FIELDS
 
     constraint_snapshot = {field: constraints.get(field) if field in constraints else None for field in canonical_fields}
@@ -479,6 +522,9 @@ def fill_missing_constraints_with_memory(query: str, history: str, constraints: 
             return updated_constraints, 0, 0
 
     print("retrieved_memory:", retrieved_memory)
+
+    if diagnostics is not None:
+        diagnostics["retrieved_memory"] = sanitize_for_json(retrieved_memory)
 
     prompt = PROMPT_FILL_MISSING_CONSTRAINTS.format(
         history=history,
@@ -528,10 +574,17 @@ def  classify_action(query, history, llm_model=""):
 
 def apply_structured_filters(df, intent, user_location,
                              use_embeddings_category=False,
-                             similarity_threshold_category=0.8):
+                             similarity_threshold_category=0.8,
+                             filter_trace=None):
     print("**** apply structured filters ****")
     print("intent: ", intent)
     df_filtered = df.copy()
+
+    def record_stage(field):
+        if filter_trace is not None:
+            filter_trace.append({"field": field, "remaining": len(df_filtered)})
+
+    record_stage("input")
 
     def filter_contains_in_fields(df_filtered, key_word, field_names):
         search_lower = key_word.lower()
@@ -553,22 +606,26 @@ def apply_structured_filters(df, intent, user_location,
                                                     field_names=["category", "name"])
         # print(df_filtered.head())
 
+    record_stage("category")
     if len(df_filtered) > 0 and intent.get("name"):
         pattern = re.escape(intent["name"])
         df_filtered = df_filtered[df_filtered['name'].str.contains(pattern, case=False, na=False)]
         print(df_filtered.head())
 
+    record_stage("name")
     if len(df_filtered) > 0 and intent.get("cuisine"):
         pattern = re.escape(intent["cuisine"])
         df_filtered = filter_contains_in_fields(df_filtered, pattern,
                                                 field_names=["category", "name"])
         print(df_filtered.head())
 
+    record_stage("cuisine")
     if len(df_filtered) > 0 and intent.get("price_level"):
         if 'price_level' in df_filtered.columns:
             df_filtered = df_filtered[df_filtered['price_level'] == intent["price_level"]]
         print(df_filtered.head())
 
+    record_stage("price_level")
     if len(df_filtered) > 0 and intent.get("has_outdoor_seating") is not None:
         expected_value = _normalize_bool_like(intent["has_outdoor_seating"])
         if expected_value is not None and 'has_outdoor_seating' in df_filtered.columns:
@@ -577,6 +634,15 @@ def apply_structured_filters(df, intent, user_location,
             ]
         print(df_filtered.head())
 
+    record_stage("has_outdoor_seating")
+    if len(df_filtered) > 0 and intent.get("wifi") is not None:
+        expected_value = _normalize_text_like(intent["wifi"])
+        if expected_value and 'wifi' in df_filtered.columns:
+            df_filtered = df_filtered[
+                df_filtered['wifi'].apply(_normalize_text_like) == expected_value
+            ]
+
+    record_stage("wifi")
     if len(df_filtered) > 0 and intent.get("noise_level"):
         expected_value = _normalize_text_like(intent["noise_level"])
         if expected_value and 'noise_level' in df_filtered.columns:
@@ -585,6 +651,7 @@ def apply_structured_filters(df, intent, user_location,
             ]
         print(df_filtered.head())
 
+    record_stage("noise_level")
     if len(df_filtered) > 0 and intent.get("good_for_kids") is not None:
         expected_value = _normalize_bool_like(intent["good_for_kids"])
         if expected_value is not None and 'good_for_kids' in df_filtered.columns:
@@ -593,6 +660,7 @@ def apply_structured_filters(df, intent, user_location,
             ]
         print(df_filtered.head())
 
+    record_stage("good_for_kids")
     if len(df_filtered) > 0 and intent.get("radius_km") is not None:
         print("user_location:", user_location)
         def within_radius(row):
@@ -601,6 +669,7 @@ def apply_structured_filters(df, intent, user_location,
         df_filtered = df_filtered[df_filtered.apply(within_radius, axis=1)]
         print(df_filtered.head())
 
+    record_stage("radius_km")
     if len(df_filtered) > 0 and intent.get("open_now") is True:
         now = datetime.now().strftime("%H:%M")
         def is_open(row):
@@ -621,15 +690,17 @@ def apply_structured_filters(df, intent, user_location,
         df_filtered = df_filtered[df_filtered.apply(is_open, axis=1)]
         print(df_filtered.head())
 
+    record_stage("open_now")
     if len(df_filtered) > 0 and intent.get("rating") is not None:
         df_filtered = df_filtered[df_filtered['rating'] >= intent["rating"]]
 
+    record_stage("rating")
     if len(df_filtered) > 0 and intent.get("parking") is not None:
         expected_value = _normalize_bool_like(intent["parking"])
         if expected_value is not None and 'parking' in df_filtered.columns:
             df_filtered = df_filtered[df_filtered['parking'].apply(_normalize_bool_like) == expected_value]
-
     print("*** Structured filter applied.")
+    record_stage("parking")
     return df_filtered
 
 
@@ -915,11 +986,17 @@ def _handle_poi_refine(query, session, user_location, embeddings, df,
     """Handle the REFINE action — parse new constraints, retrieve POIs.
        If reset_constraints=True: start from empty constraints (change of mind).
     """
+    diagnostics = (
+        {"action": "refine", "filter_counts": [], "retrieved_memory": []}
+        if os.environ.get("NAV_DIAGNOSTICS", "0") == "1" else None
+    )
     new_constraints, input_tokens, output_tokens = parse_query_to_constraints(
         query, history=history, llm_model=llm_model
     )
 
     print("[DEBUG] New constraints from query:", new_constraints)
+    if diagnostics is not None:
+        diagnostics["parsed_constraints"] = dict(new_constraints)
     tokens_query_input += input_tokens
     tokens_query_output += output_tokens
 
@@ -950,6 +1027,7 @@ def _handle_poi_refine(query, session, user_location, embeddings, df,
         constraints=session.poi_constraints,
         context=session.user_context,
         llm_model=llm_model,
+        diagnostics=diagnostics,
     )
     tokens_query_input += input_tokens
     tokens_query_output += output_tokens
@@ -964,7 +1042,8 @@ def _handle_poi_refine(query, session, user_location, embeddings, df,
     print("[DEBUG] Updated context preferences:", session.user_context.preferences.poi)
 
     df_filtered = apply_structured_filters(
-        df, session.poi_constraints, user_location
+        df, session.poi_constraints, user_location,
+        filter_trace=diagnostics["filter_counts"] if diagnostics is not None else None,
     )
 
     retrieved_pois = retrieve_top_k_semantically(
@@ -986,9 +1065,24 @@ def _handle_poi_refine(query, session, user_location, embeddings, df,
 
     _finalize_turn(session, query, response, pois_output)
 
+    if diagnostics is not None:
+        diagnostics["filled_constraints"] = dict(session.poi_constraints)
+        diagnostics["retrieved_poi_count"] = len(pois_output)
+        diagnostics["llm_calls"] = get_llm_diagnostics()
+        diagnostics["configuration"] = {
+            "llm_model": llm_model,
+            "api_version": os.getenv("AZURE_API_VERSION") or os.getenv("AZURE_OPENAI_API_VERSION"),
+            "memory_backend": NAV_MEMORY_BACKEND,
+            "use_memory": USE_MEMORY,
+            "memory_top_k": NAV_MEMORY_TOP_K,
+            "top_k": top_k,
+            "embedding_device": EMBEDDING_DEVICE,
+        }
+
     return _build_return_dict(
         response, pois_output, session, user_id,
-        tokens_query_input, tokens_query_output
+        tokens_query_input, tokens_query_output,
+        **({"diagnostics": diagnostics} if diagnostics is not None else {}),
     )
 
 
@@ -1002,6 +1096,7 @@ def run_rag_navigation(
     user_id=1,
     user_location_name: str = "Philadelphia, PA",
 ):
+    begin_llm_diagnostics(os.environ.get("NAV_DIAGNOSTICS", "0") == "1")
     print("[DEBUG] NLU active:", use_nlu)
 
     session_manager = SessionManager.get_instance()
@@ -1150,6 +1245,9 @@ def load_dataset(path_dataset, nrows, filter_city):
     )
     df_filtered['good_for_kids'] = df_filtered['attributes'].apply(
         lambda attributes: _extract_attribute(attributes, "GoodForKids", "bool")
+    )
+    df_filtered['wifi'] = df_filtered['attributes'].apply(
+        lambda attributes: _extract_attribute(attributes, "WiFi", "text")
     )
     df_filtered['text'] = df_filtered.apply(preprocess_poi_json, axis=1)
 
